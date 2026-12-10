@@ -280,7 +280,7 @@ class TestWAFLogParsing:
         assert event['request'] == '/dataset/123'
         assert event['request_path'] == '/dataset/123'
         assert event['http_version'] == 'HTTP/1.1'
-        assert event['status'] == 429
+        assert event['status'] == '429'
         assert event['nginx_bytes_sent'] == 456
         assert event['waf_detection'] == 'bot-detection'
 
@@ -394,6 +394,96 @@ class TestDropFilters:
 
         assert len(events) == 1
         assert events[0]['waf_detection'] == 'bot-detection'
+
+
+def proxy_syslog(proc, app_name, body):
+    return (
+        '<14>1 2026-11-13T20:00:00.000000+00:00 gsa-datagov.prod.' + app_name + ' '
+        '01234567-89ab-cdef-0123-456789abcdef [' + proc + '] - '
+        '[tags@47450 app_name="' + app_name + '" instance_id="0" '
+        'ip="10.10.1.5" job="router" space_name="prod"] ' + body
+    )
+
+
+NGINX_429 = (
+    'NginxLog "GET /dataset/123?q=1 HTTP/1.1" 429 169 "{waf}" '
+    'host:"catalog.data.gov" '
+    'x_forwarded_for:"203.0.113.42, 64.252.66.100, 127.0.0.1" '
+    'referer:"-" user_agent:"Mozilla/5.0" '
+    'vcap_request_id:"23d602c4-35f1-4381-4a81-cc0991657a73" request_time:0.001'
+)
+
+ROUTER_429 = (
+    'catalog.data.gov - [2026-11-13T20:00:00.123456789Z] '
+    '"GET /dataset/123?q=1 HTTP/1.1" 429 0 169 "-" "Mozilla/5.0" '
+    '"127.0.0.1:54321" "10.10.2.10:8080" '
+    'x_forwarded_for:"203.0.113.42, 64.252.66.100, 127.0.0.1" '
+    'x_forwarded_proto:"https" vcap_request_id:"23d602c4-35f1-4381-4a81-cc0991657a73"'
+)
+
+
+class TestSingle429Event:
+    """Each proxy 429 is kept once, as the NginxLog event (GSA/data.gov#6458)."""
+
+    def test_extended_nginx_429_has_router_fields(self, s3_client):
+        clear_s3_bucket(s3_client, S3_BUCKET)
+
+        body = NGINX_429.format(waf='ratelimit')
+        send_log_event(proxy_syslog('APP/PROC/WEB/0', 'datagov-catalog-proxy', body))
+
+        events = wait_for_log_events(s3_client, S3_BUCKET)
+
+        assert len(events) == 1
+        event = events[0]
+        assert event['waf_detection'] == 'ratelimit'
+        assert event['status'] == '429'
+        assert event['hostname'] == 'catalog.data.gov'
+        assert event['real_ip'] == '203.0.113.42'
+        assert event['http_user_agent'] == 'Mozilla/5.0'
+        assert event['vcap_request_id'] == '23d602c4-35f1-4381-4a81-cc0991657a73'
+        assert event['request_time'] == 0.001
+
+    def test_non_waf_nginx_429_is_kept_without_detection(self, s3_client):
+        clear_s3_bucket(s3_client, S3_BUCKET)
+
+        body = NGINX_429.format(waf='-')
+        send_log_event(proxy_syslog('APP/PROC/WEB/0', 'datagov-catalog-proxy', body))
+
+        events = wait_for_log_events(s3_client, S3_BUCKET)
+
+        assert len(events) == 1
+        assert 'waf_detection' not in events[0]
+        assert events[0]['real_ip'] == '203.0.113.42'
+
+    def test_extended_nginx_non_429_is_dropped(self, s3_client):
+        clear_s3_bucket(s3_client, S3_BUCKET)
+
+        body = NGINX_429.format(waf='-').replace(' 429 169 ', ' 200 169 ')
+        send_log_event(proxy_syslog('APP/PROC/WEB/0', 'datagov-catalog-proxy', body))
+
+        time.sleep(5)
+
+        assert get_s3_log_events(s3_client, S3_BUCKET) == []
+
+    def test_router_429_for_proxy_is_dropped(self, s3_client):
+        clear_s3_bucket(s3_client, S3_BUCKET)
+
+        for app in ('datagov-catalog-proxy', 'datagov-harvest-proxy'):
+            send_log_event(proxy_syslog('RTR/0', app, ROUTER_429))
+
+        time.sleep(5)
+
+        assert get_s3_log_events(s3_client, S3_BUCKET) == []
+
+    def test_router_429_for_other_app_is_kept(self, s3_client):
+        clear_s3_bucket(s3_client, S3_BUCKET)
+
+        send_log_event(proxy_syslog('RTR/0', 'inventory-proxy', ROUTER_429))
+
+        events = wait_for_log_events(s3_client, S3_BUCKET)
+
+        assert len(events) == 1
+        assert events[0]['status'] == '429'
 
 
 class TestFieldRemoval:
