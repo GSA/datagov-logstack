@@ -55,7 +55,7 @@ class TestWAFGrok(unittest.TestCase):
             return f'(?:{pattern})'
 
         python_expression = re.sub(
-            r'%\{(WORD|INT|NUMBER)(?::([a-z_]+))?(?::int)?\}',
+            r'%\{(WORD|INT|NUMBER)(?::([a-z_]+))?(?::(?:int|float))?\}',
             expand_grok_token,
             grok_expression,
         )
@@ -143,15 +143,54 @@ class TestWAFGrok(unittest.TestCase):
         )
         self.assertEqual(fields['waf_detection'], '-')
 
-    def test_drop_condition_keeps_only_detected_nginx_events(self):
+    def test_drop_condition_keeps_only_nginx_429s(self):
         # Check the real Logstash drop condition, not a Python reimplementation.
         self.assertRegex(
             self.config,
             r'\[log_data\]\s*=~\s*/\^NginxLog/\s+and\s+'
-            r'\(!\[waf_detection\]\s+or\s+'
-            r'\[waf_detection\]\s*==\s*"-"\)',
+            r'\[status\]\s*!=\s*"429"',
         )
         self.assertRegex(self.config, r'\[hostname\]\s*=~\s*/\^logstash-/')
+
+    def test_drop_condition_drops_router_429s_for_proxies_only(self):
+        self.assertRegex(
+            self.config,
+            r'\[instance_info\]\s*=~\s*/\^RTR/\s+and\s+'
+            r'\[status\]\s*==\s*"429"\s+and\s+'
+            r'\[message\]\s*=~\s*/app_name="datagov-\(catalog\|harvest\)-proxy"/',
+        )
+
+    def test_extended_format_extracts_router_fields(self):
+        fields = self.parse(
+            'NginxLog "GET /dataset/123?q=1 HTTP/1.1" 429 169 "ratelimit" '
+            'host:"catalog.data.gov" '
+            'x_forwarded_for:"203.0.113.9, 64.252.1.1, 127.0.0.1" '
+            'referer:"-" user_agent:"Mozilla \\x22quoted\\x22 test" '
+            'vcap_request_id:"23d602c4-35f1-4381-4a81-cc0991657a73" '
+            'request_time:0.001'
+        )
+
+        self.assertEqual(fields['waf_detection'], 'ratelimit')
+        self.assertEqual(fields['hostname'], 'catalog.data.gov')
+        self.assertEqual(
+            fields['x_forwarded_for'], '203.0.113.9, 64.252.1.1, 127.0.0.1'
+        )
+        self.assertEqual(fields['http_referer'], '-')
+        self.assertEqual(fields['http_user_agent'], 'Mozilla \\x22quoted\\x22 test')
+        self.assertEqual(
+            fields['vcap_request_id'], '23d602c4-35f1-4381-4a81-cc0991657a73'
+        )
+        self.assertEqual(float(fields['request_time']), 0.001)
+
+    def test_extended_format_without_detection_parses(self):
+        fields = self.parse(
+            'NginxLog "GET / HTTP/1.1" 429 169 "-" host:"catalog.data.gov" '
+            'x_forwarded_for:"-" referer:"-" user_agent:"curl/8.7.1" '
+            'vcap_request_id:"-" request_time:0.000'
+        )
+
+        self.assertEqual(fields['waf_detection'], '-')
+        self.assertEqual(fields['status'], '429')
 
     def test_existing_router_grok_is_preserved(self):
         # Router logs and WAF proxy logs remain separate events but both now
