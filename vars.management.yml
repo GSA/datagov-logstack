@@ -7,7 +7,7 @@ logstash_java_options: -Xms512m -Xmx512m
 # Number of instances of the Logstash to run.
 logstash_instances: 2
 # Amount of memory to provide to the Logstash (Java) application.
-logstash_memory: 1024
+logstash_memory: 2048
 # Assign route for the log shipper. This will be used as the logdrain for other
 # Cloud Foundry applications.
 hostname: logstash-prod-datagov
