@@ -21,6 +21,8 @@ cf app "${prefix}-space-drain" > /dev/null 2>&1 && echo "Drain already exists." 
 # install drain plugin if it isn't installed
 if ! cf plugins | grep -q drain; then
     echo "cf-drain-cli plugin not found. Installing..."
+    # The plugin binary needs glibc; the cg-cli-tools image is Alpine (musl).
+    apk add --no-cache gcompat &&
     curl -L -o drain-plugin https://github.com/cloudfoundry/cf-drain-cli/releases/download/v2.0.0/cf-drain-cli-linux --insecure &&
     cf install-plugin -f  drain-plugin &&
     rm -f drain-plugin &&
